@@ -184,14 +184,58 @@ struct Shadow {
 	MobileRenderPlan::Page page;
 	uint64_t cacheKey = 0;
 	float maxCoverage = 0.0f;
+	// One signature and one lazy staging lookup per candidate, even when
+	// the caster spans several faces. Only current-frame data lives here.
+	struct BatchCandidate {
+		MobileShadowCache::Signature content;
+		const uint32_t *indexes = nullptr;
+		bool resolved = false;
+	};
+	std::vector<BatchCandidate> candidates;
 	struct Face {
+		struct BatchSlot { unsigned slot, candidate; };
 		std::vector<const drawSurf_t *> casters;
 		MobileShadowCache::Signature content;
-		std::vector<MobileShadowBatch::Source> batchSources;
+		std::vector<BatchSlot> batchSlots;
 		std::vector<MobileShadowBatch::Draw> batches;
 		std::vector<unsigned char> batchedCasters;
 	};
 	std::array<Face, 12> faces;
+
+	void PrepareBatches( MobileShadowBatch::Cache &cache, const std::array<MobileShadowCache::FaceState, 12> *retained,
+		std::vector<MobileShadowBatch::Source> &sources ) {
+		for ( int face = 0; face < 12; ++face ) {
+			auto &job = faces[face];
+			if ( job.batchSlots.empty() || (retained && !(*retained)[face].FinalDirty(job.content)) ) continue;
+			sources.clear();
+			sources.reserve(job.batchSlots.size());
+			for ( const auto &entry : job.batchSlots ) {
+				auto &candidate = candidates[entry.candidate];
+				const auto *surf = job.casters[entry.slot];
+				if ( !candidate.resolved ) {
+					candidate.indexes = reinterpret_cast<const uint32_t *>(vertexCache.ReadSubmittedIndexes(surf->indexCache,surf->numIndexes));
+					candidate.resolved = true;
+				}
+				if ( !candidate.indexes ) continue; // retain the ordinary DrawCaster fallback
+				sources.emplace_back();
+				auto &source = sources.back();
+				source.surface = surf;
+				source.indexes = candidate.indexes;
+				source.count = surf->numIndexes;
+				source.vertices = surf->numVerts;
+				source.baseVertex = surf->ambientCache.offset / sizeof(idDrawVert);
+				source.vertexBuffer = vertexCache.VertexBuffer(surf->ambientCache);
+				source.modelMatrix = surf->space->modelMatrix;
+				source.content = candidate.content;
+				source.slot = entry.slot;
+			}
+			job.batches = cache.Prepare(cacheKey,face,sources);
+			if ( !job.batches.empty() ) {
+				job.batchedCasters.assign(job.casters.size(),0);
+				for ( const auto &batch : job.batches ) for ( unsigned slot : batch.slots ) job.batchedCasters[slot] = 1;
+			}
+		}
+	}
 };
 
 bool HasNegativeColor( const Packet &p ) {
@@ -472,17 +516,12 @@ void MobileLightingStage::BeginFrame( const emptyCommand_t *commands ) {
 	// All index assembly/uploads precede the single depth-atlas render pass.
 	// Keep CPU staging reads and buffer uploads outside its tile rendering.
 	impl->shadowBatches.BeginFrame(r_questShadowBatching.GetBool(),vertexCache.StaticRevision(),impl->cacheFrame);
-	for (Shadow &shadow : impl->shadows) {
+	std::vector<MobileShadowBatch::Source> sources; // scratch reused across all dirty faces
+	for ( Shadow &shadow : impl->shadows ) {
+		if ( shadow.candidates.empty() ) continue;
 		auto cached = impl->shadowCache.find(shadow.cacheKey);
-		for (int face = 0; face < 12; ++face) {
-			auto &job = shadow.faces[face];
-			if (r_questShadowCache.GetBool() && cached != impl->shadowCache.end() && !cached->second.faces[face].FinalDirty(job.content)) continue;
-			job.batches = impl->shadowBatches.Prepare(shadow.cacheKey,face,job.batchSources);
-			if (!job.batches.empty()) {
-				job.batchedCasters.assign(job.casters.size(),0);
-				for (const auto &batch : job.batches) for (unsigned slot : batch.slots) job.batchedCasters[slot]=1;
-			}
-		}
+		const bool retain = r_questShadowCache.GetBool() && cached != impl->shadowCache.end();
+		shadow.PrepareBatches(impl->shadowBatches, retain ? &cached->second.faces : nullptr, sources);
 	}
 	impl->DrawShadows();
 	impl->shadowBuilds = impl->refreshedFaces ? 1 : 0;
@@ -613,6 +652,7 @@ void MobileLightingStage::Impl::PlanShadows() {
 	std::map<std::pair<uint64_t,bool>,unsigned> ordinals;
 	std::vector<Shadow> unique;
 	shadowIndex.clear();
+	const bool batching = r_questShadowBatching.GetBool() && sizeof(glIndex_t) == sizeof(uint32_t);
 	for ( Shadow &s : shadows ) {
 		s.maxCoverage = float(s.light->scissorRect.GetArea()) / std::max(1, s.view->viewport.GetArea());
 		Signature base;
@@ -627,17 +667,10 @@ void MobileLightingStage::Impl::PlanShadows() {
 				Signature content;
 				bool cacheable;
 				if ( !DescribeCaster(surf,s.light,content,cacheable) ) continue;
-				MobileShadowBatch::Source source;
-				if (r_questShadowBatching.GetBool() && sizeof(glIndex_t)==sizeof(uint32_t) && cacheable && surf->material->Coverage() == MC_OPAQUE &&
-					surf->ambientCache.offset % sizeof(idDrawVert) == 0) {
-					source.indexes = reinterpret_cast<const uint32_t *>(vertexCache.ReadSubmittedIndexes(surf->indexCache,surf->numIndexes));
-					if (source.indexes) {
-						source.surface=surf; source.count=surf->numIndexes; source.vertices=surf->numVerts;
-						source.baseVertex=surf->ambientCache.offset/sizeof(idDrawVert);
-						source.vertexBuffer=vertexCache.VertexBuffer(surf->ambientCache);
-						source.modelMatrix=surf->space->modelMatrix; source.content=content;
-					}
-				}
+				const bool eligible = batching && cacheable && surf->material->Coverage() == MC_OPAQUE &&
+					surf->ambientCache.offset % sizeof(idDrawVert) == 0;
+				const unsigned candidate = unsigned(s.candidates.size());
+				if ( eligible ) s.candidates.push_back({content});
 				unsigned mask = 63;
 				if ( !s.light->mobileParallel && !surf->geometryBounds.IsCleared() ) {
 					idVec3 corners[8];surf->geometryBounds.ToPoints(corners);
@@ -652,10 +685,7 @@ void MobileLightingStage::Impl::PlanShadows() {
 					if ( !(mask & (1u<<face)) ) continue;
 					const int index = local*6+face;
 					s.faces[index].casters.push_back(surf);casters[index].Add(content);
-					if (source.surface) {
-						source.slot=unsigned(s.faces[index].casters.size()-1);
-						s.faces[index].batchSources.push_back(source);
-					}
+					if ( eligible ) s.faces[index].batchSlots.push_back({unsigned(s.faces[index].casters.size()-1),candidate});
 				}
 			}
 		}

@@ -61,6 +61,8 @@ struct idVertexCache{
  int vertexUseCount=0,indexUseCount=0,basePointer=0,currentFrame=2;
  GLuint VertexOffset(vertCacheHandle_t h)const{return h.isStatic?h.offset:dynamicData.vertexBuffer.PhysicalOffset(h.offset);}
  GLuint IndexOffset(vertCacheHandle_t h)const{return h.isStatic?h.offset:dynamicData.indexBuffer.PhysicalOffset(h.offset);}
+ mutable unsigned stagingReads=0;
+ GLuint VertexBuffer(vertCacheHandle_t h)const{assert(h.isStatic);return staticVertexBuffer;}
  void VertexPosition(vertCacheHandle_t,attribBind_t attrib=ATTRIB_REGULAR);
  void *IndexPosition(vertCacheHandle_t);void BindExternalIndexBuffer(GLuint);
  const glIndex_t *ReadSubmittedIndexes(vertCacheHandle_t,unsigned)const;
@@ -146,6 +148,34 @@ struct Fixture{
   require(glGetError()==GL_NO_ERROR,"fixture GL setup");
  }
  ~Fixture(){renderer.shadowBatches.Clear();vertexCache.dynamicData.indexBuffer.Destroy();glDeleteBuffers(1,&vertexCache.staticVertexBuffer);glDeleteTextures(2,depth);glDeleteTextures(1,&sampleTexture);glDeleteTextures(1,&alpha);glDeleteFramebuffers(2,fbo);glDeleteFramebuffers(1,&sampleFbo);glDeleteVertexArrays(1,&vao);vertexCache.currentIndexBuffer=0;}
+ void checkDeferredSources(){
+  drawSurf_t stale=surfs[0];stale.indexCache.frameNumber=17;
+  std::vector<MobileShadowBatch::Source> scratch;
+  auto plan=[&](){
+   Shadow s={};s.cacheKey=19;
+   for(unsigned i=0;i<5;++i)s.candidates.push_back({sources[0][i].content});
+   for(int face:{0,1}){
+    auto &job=s.faces[face];
+    job.casters={&surfs[0],&surfs[PerFace-1],&surfs[1],&stale,&surfs[2],&surfs[3]};
+    job.batchSlots={{0,0},{2,1},{3,4},{4,2},{5,3}}; // gap for a cutout; stale fallback at slot 3
+   }
+   return s;
+  };
+  std::array<MobileShadowCache::FaceState,12> retained={};
+  retained[0].haveFinal=retained[1].haveFinal=true;
+  next();auto clean=plan();vertexCache.stagingReads=0;
+  clean.PrepareBatches(renderer.shadowBatches,&retained,scratch);
+  require(!vertexCache.stagingReads&&scratch.empty(),"retained faces assembled batch sources");
+  retained[1].haveFinal=false;
+  next();auto partial=plan();partial.PrepareBatches(renderer.shadowBatches,&retained,scratch);
+  require(vertexCache.stagingReads==5&&scratch.size()==4,"dirty face did not resolve its eligible casters");
+  next();auto dirty=plan();vertexCache.stagingReads=0;
+  dirty.PrepareBatches(renderer.shadowBatches,nullptr,scratch);
+  require(vertexCache.stagingReads==5,"shared casters were resolved more than once");
+  require(dirty.faces[0].batches.empty()&&dirty.faces[1].batches.size()==1,"retained face warmed batch cache");
+  require(dirty.faces[1].batchedCasters==std::vector<unsigned char>({1,0,1,0,1,1}),"wrong cutout/stale fallback slots");
+  renderer.shadowBatches.Clear();
+ }
  void splitModels(bool split){
   other.modelMatrix[0]=-.9f;other.modelMatrix[5]=1.1f;other.modelMatrix[12]=.213f;
   for(int i=0;i<MeshCount;++i)surfs[i].space=split&&i%2?&other:&entity;
@@ -188,7 +218,7 @@ struct Fixture{
 };
 extern "C" const char *validate(GLuint program,GLuint sample){
  static std::string error;
- try{Fixture f(program,sample);unsigned baseline=0,merged=0;
+ try{Fixture f(program,sample);f.checkDeferredSources();unsigned baseline=0,merged=0;
   for(int frame=0;frame<11;++frame){
    if(frame==2)f.rotateIndexes(false);
    if(frame==9)f.splitModels(true);
@@ -245,10 +275,13 @@ def main():
                 'VERTEX_POSITION':method(ENGINE/'renderer/VertexCache.cpp','void idVertexCache::VertexPosition('),
                 'INDEX_POSITION':method(ENGINE/'renderer/VertexCache.cpp','void *idVertexCache::IndexPosition('),
                 'BIND_INDEX':method(ENGINE/'renderer/VertexCache.cpp','void idVertexCache::BindExternalIndexBuffer('),
-                'READ_INDEX':method(ENGINE/'renderer/VertexCache.cpp','const glIndex_t *idVertexCache::ReadSubmittedIndexes('),
+                'READ_INDEX':method(ENGINE/'renderer/VertexCache.cpp','const glIndex_t *idVertexCache::ReadSubmittedIndexes(').replace('{','{++stagingReads;',1),
                 'SNAPSHOT_INDEX':method(ENGINE/'renderer/VertexCache.cpp','void idVertexCache::SnapshotStaticIndexes('),
                 'DRAW_BATCH':method(ENGINE/'renderer/backend/stages/MobileLightingStage.cpp','void MobileLightingStage::Impl::DrawShadowBatch(')}
-            text=SHELL
+            # Keep the shared streaming-test shell independent of this shadow fixture.
+            shadow_plan=method(ENGINE/'renderer/backend/stages/MobileLightingStage.cpp','struct Shadow {')
+            text=SHELL.replace('unsigned count=6;', 'unsigned numIndexes=6,numVerts=4;')
+            text=text.replace('struct Fixture{','using viewDef_t=View;struct viewLight_t;\n'+shadow_plan+';\nstruct Fixture{')
             for key,value in substitutions.items():text=text.replace(key,value)
             production=''.join((ENGINE/p).read_text() for p in ('renderer/backend/GpuBuffer.cpp','renderer/backend/MobileShadowBatch.h'))
             names=set(re.findall(r'\bqgl(\w+)',production+text)) - {'BufferStorage','DrawElements'}
