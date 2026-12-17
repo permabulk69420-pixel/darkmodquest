@@ -11,6 +11,7 @@
 #include "renderer/backend/MobileUniform.h"
 #include "renderer/backend/MobileStereoView.h"
 #include "renderer/backend/stages/MobileLightingStage.h"
+#include <cstring>
 #include <unordered_map>
 #include <map>
 #include <limits>
@@ -27,6 +28,26 @@ struct MotionUniforms : GLSLUniformGroup {
 	DEFINE_MOBILE_UNIFORM(sampler,texture)
 	DEFINE_MOBILE_UNIFORM(float,alphaTest)
 	DEFINE_MOBILE_UNIFORM(float,alpha)
+};
+// Each uniform has fixed eye transforms for one motion pass. Compare inputs
+// before doing the matrix products, not just the outputs in MobileUniform.
+struct MotionTransforms {
+	struct CachedMvp {
+		bool valid=false;
+		float model[16];
+		void Set(MobileUniform_mat4 &uniform,const float *nextModel,const float worldView[2][16],const float projection[2][16]) {
+			if(valid && !std::memcmp(model,nextModel,sizeof(model)))return;
+			float modelView[16],mvp[2][16];
+			for(int eye=0;eye<2;++eye) {
+				myGlMultMatrix(nextModel,worldView[eye],modelView);
+				myGlMultMatrix(modelView,projection[eye],mvp[eye]);
+			}
+			uniform.SetArray(2,mvp[0]);
+			std::memcpy(model,nextModel,sizeof(model));
+			valid=true;
+		}
+	};
+	CachedMvp current,previous;
 };
 struct MeshKey {
 	uint64_t entity, geometry, topology;
@@ -77,7 +98,7 @@ struct OpenXRSpaceWarp::Impl {
 	float previousWorldView[2][16]={},previousProjection[2][16]={};
 	MobileStereoView current;
 	float nearMetres=0.1f;
-	void DrawSurface(const drawSurf_t *surf, MotionUniforms *u);
+	void DrawSurface(const drawSurf_t *surf, MotionUniforms *u, MotionTransforms &transforms);
 };
 
 OpenXRSpaceWarp::OpenXRSpaceWarp():impl(new Impl) {}
@@ -132,7 +153,7 @@ void OpenXRSpaceWarp::BeginFrame() {
 	if(!vr_spaceWarp.GetBool())ResetHistory();
 }
 
-void OpenXRSpaceWarp::Impl::DrawSurface(const drawSurf_t *surf,MotionUniforms *u) {
+void OpenXRSpaceWarp::Impl::DrawSurface(const drawSurf_t *surf,MotionUniforms *u,MotionTransforms &transforms) {
 	const MeshKey key={surf->space->mobileCacheId,surf->motionGeometryId,surf->motionTopologyId,surf->material};
 	auto &old=meshes[key];
 	const bool matching=havePrevious && old.frame+1==serial && old.numVerts==surf->numVerts && old.numIndexes==surf->numIndexes;
@@ -141,15 +162,10 @@ void OpenXRSpaceWarp::Impl::DrawSurface(const drawSurf_t *surf,MotionUniforms *u
 		(old.vertices.isStatic || ((old.vertices.frameNumber+1)&VERTCACHE_FRAME_MASK)==surf->ambientCache.frameNumber);
 	if(oldVerticesValid)previousVertices=old.vertices;
 	if(!surf->ambientCache.isStatic) {if(oldVerticesValid)++animated;else ++fallbacks;}
-	float currentMvp[2][16],previousMvp[2][16],modelView[16];
-	for(int eye=0;eye<2;++eye) {
-		myGlMultMatrix(surf->space->modelMatrix,current.worldView[eye],modelView);
-		myGlMultMatrix(modelView,current.projection[eye],currentMvp[eye]);
-		const float *model=matching?old.model:surf->space->modelMatrix;
-		myGlMultMatrix(model,havePrevious?previousWorldView[eye]:current.worldView[eye],modelView);
-		myGlMultMatrix(modelView,havePrevious?previousProjection[eye]:current.projection[eye],previousMvp[eye]);
-	}
-	u->currentMvp.SetArray(2,currentMvp[0]);u->previousMvp.SetArray(2,previousMvp[0]);
+	// Surfaces sharing a current transform may have different mesh history.
+	transforms.current.Set(u->currentMvp,surf->space->modelMatrix,current.worldView,current.projection);
+	transforms.previous.Set(u->previousMvp,matching?old.model:surf->space->modelMatrix,
+		havePrevious?previousWorldView:current.worldView,havePrevious?previousProjection:current.projection);
 	const GLuint currentBuffer=vertexCache.VertexBuffer(surf->ambientCache), previousBuffer=vertexCache.VertexBuffer(previousVertices);
 	qglBindBuffer(GL_ARRAY_BUFFER,currentBuffer);
 	qglVertexAttribPointer(0,3,GL_FLOAT,GL_FALSE,sizeof(idDrawVert),(void *)(uintptr_t(vertexCache.VertexOffset(surf->ambientCache))+offsetof(idDrawVert,xyz)));
@@ -225,7 +241,8 @@ bool OpenXRSpaceWarp::Render(const viewDef_t *view,const MobileStereoView &stere
 		qglDepthRangef(0,1);qglClearDepthf(1);qglClearColor(0,0,0,1);qglClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
 		qglBindVertexArray(s.vao);qglEnableVertexAttribArray(0);qglEnableVertexAttribArray(1);qglEnableVertexAttribArray(8);
 		s.program->Activate();auto *u=s.program->GetUniformGroup<MotionUniforms>();u->texture.Set(0);
-		for(int i=0;i<view->numDrawSurfs;++i)if(Eligible(view->drawSurfs[i],view))s.DrawSurface(view->drawSurfs[i],u);
+		MotionTransforms transforms;
+		for(int i=0;i<view->numDrawSurfs;++i)if(Eligible(view->drawSurfs[i],view))s.DrawSurface(view->drawSurfs[i],u,transforms);
 		error=qglGetError();
 	}
 	for(auto it=s.meshes.begin();it!=s.meshes.end();) {

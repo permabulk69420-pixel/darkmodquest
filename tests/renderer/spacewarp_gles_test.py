@@ -168,7 +168,13 @@ extern "C" XrResult xrReleaseSwapchainImage(XrSwapchain chain,const XrSwapchainI
 '''
 
 CHECKS=r'''
+static int motionProducts=0;
+void countedMultMatrix(const float *a,const float *b,float *out){
+ ++motionProducts;myGlMultMatrix(a,b,out);
+}
+#define myGlMultMatrix countedMultMatrix
 #include "renderer/vr/OpenXRSpaceWarp.cpp"
+#undef myGlMultMatrix
 #include "renderer/vr/OpenXRSwapchain.cpp"
 ATTACHMENTS
 void require(bool ok,const char *s){if(!ok)throw std::runtime_error(s);}
@@ -313,6 +319,25 @@ extern "C" const char *validate_spacewarp(GLuint program,GLuint depthProgram){
   closeTo(gamePose.position.x,-20*.02309f,"game/XR x");closeTo(gamePose.position.y,30*.02309f,"game/XR y");closeTo(gamePose.position.z,40*.02309f,"game/XR z");
   const auto forward=SpaceWarpMath::Rotate(gamePose.orientation,{0,0,-1});closeTo(forward.x,-1,"game/XR yaw");
   programManager->program.valid=false;f.warp.BeginFrame();require(!f.warp.Render(&f.view,f.stereo,f.pose,f.time,XR_GameUnitsToMetres),"failed shader rendered");require(!f.warp.Chain(views,info),"failed shader chained");programManager->program.valid=true;
+  }
+  {WarpFixture pair(program,depthProgram);
+   // Keep a second mesh closer to the camera so its own motion wins the depth test.
+   pair.surf.ambientCache.isStatic=true;pair.position(0,0,-5);
+   viewEntity_t frontSpace;frontSpace.mobileCacheId=2;frontSpace.modelMatrix[12]=1;
+   drawSurf_t front=pair.surf;front.space=&frontSpace;front.ambientCache.offset=4*sizeof(idDrawVert);
+   drawSurf_t *surfaces[]={&pair.surf,&front};pair.view.drawSurfs=surfaces;pair.view.numDrawSurfs=2;
+   pair.frame(0,0,.75,true);
+   // Identical current models do not imply identical previous models.
+   pair.entity.modelMatrix[12]=1;pair.frame(0,0,.75,false);
+   // Both models now match. A new camera still requires one fresh stereo pair.
+   pair.stereo.worldView[0][12]=.5f;pair.stereo.worldView[1][12]=-.5f;
+   motionProducts=0;pair.frame(.125,0,.75,false,-.125);
+   require(motionProducts==8,"expected one current and one previous stereo MVP for shared transforms");
+   // The inverse case: shared previous model, distinct current models.
+   pair.entity.modelMatrix[12]=-1;pair.frame(0,0,.75,false);
+   // A mesh with no matching history must use its current model as the fallback.
+   pair.entity.modelMatrix[12]=frontSpace.modelMatrix[12]=2;++front.motionTopologyId;
+   pair.frame(0,0,.75,false);
   }
   {WarpFixture streamed(program,depthProgram);streamed.enableStreaming();
    streamed.streamedPosition(0,-5);streamed.frame(0,0,.8,true);
